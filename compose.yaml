@@ -1,0 +1,51 @@
+x-python: &python
+  image: ${CHECKPOINT_IMAGE:-solo-lite-verifier:20261126-v3}
+  pull_policy: never
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /project
+  volumes:
+    - .:/project:ro
+  networks: [isolated]
+  entrypoint: [python3, -B]
+
+services:
+  source:
+    <<: *python
+    volumes: [.:/project:ro, source-state:/state]
+    command: [checkpoint.py, node, /state/checkpoints.sqlite, --host, 0.0.0.0]
+  target:
+    <<: *python
+    volumes: [.:/project:ro, target-state:/state]
+    command: [checkpoint.py, node, /state/checkpoints.sqlite, --host, 0.0.0.0]
+  gateway:
+    <<: *python
+    volumes: [.:/project:ro, route-state:/state]
+    command: [checkpoint.py, gateway, 'source:8080', 'target:8080', /state/route.phase, --host, 0.0.0.0]
+  check:
+    <<: *python
+    entrypoint: [sh, -eu, -c]
+    command:
+      - |
+        status=0
+        python3 -B -c 'import platform, sqlite3, sys; assert sys.version_info[:2] == (3, 11); print(platform.python_version(), sqlite3.sqlite_version)' || status=$$?
+        printf 'dependency_exit=%s\n' "$$status"
+        [ "$$status" -eq 0 ] || exit "$$status"
+        python3 -B -m unittest -v || status=$$?
+        printf 'tests_exit=%s\n' "$$status"
+        [ "$$status" -eq 0 ] || exit "$$status"
+        python3 -B demo.py gateway:8080 source:8080 target:8080 || status=$$?
+        printf 'demo_exit=%s\n' "$$status"
+        exit "$$status"
+networks:
+  isolated:
+    internal: true
+
+volumes:
+  source-state:
+  target-state:
+  route-state:
