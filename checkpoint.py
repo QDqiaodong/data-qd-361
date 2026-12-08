@@ -112,8 +112,9 @@ def lookup_state(conn, job):
 
 
 class Node:
-    def __init__(self, path):
+    def __init__(self, path, frame_dir=None, frame_budget=None):
         self.path = path
+        self.frame_cache = None
         with closing(self.connect()) as conn, conn:
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('CREATE TABLE IF NOT EXISTS state ('
@@ -123,6 +124,17 @@ class Node:
             if 'epoch' not in columns:
                 # Database files created by the pre-handoff schema.
                 conn.execute('ALTER TABLE state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0')
+        if frame_dir is not None:
+            from frame_cache import FrameCache
+            self.frame_cache = FrameCache(frame_dir, frame_budget,
+                                          self.checkpoint_frame, self.path)
+
+    def checkpoint_frame(self, job):
+        """Current checkpoint for a job, or None when the job is unknown."""
+        with closing(self.connect()) as conn:
+            row = conn.execute('SELECT frame FROM state WHERE job=?',
+                               (job,)).fetchone()
+            return row[0] if row else None
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=3)
@@ -375,9 +387,50 @@ class Gateway:
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 requires keep-alive responses to carry framing headers; every
+    # response here sets Content-Length, so persistent connections (including
+    # the 100-continue handshake) are safe.
+    protocol_version = 'HTTP/1.1'
+
     def setup(self):
-        self.request.settimeout(5)
+        # Frame uploads/downloads may deliberately stay paused by a slow
+        # peer; the cache never does synchronous network IO while holding its
+        # state lock, so an open-ended socket timeout cannot stall others.
+        self.request.settimeout(None)
         super().setup()
+
+    def is_frame_path(self):
+        path = self.path.split('?', 1)[0]
+        return path.startswith('/frames/')
+
+    def handle_expect_100(self):
+        # Frame PUTs send their own 100 Continue only after the cache has
+        # reserved the requested capacity (and answer 507 without one when it
+        # cannot).  Every other endpoint keeps the standard automatic 100.
+        if self.is_frame_path():
+            return True
+        return super().handle_expect_100()
+
+    def do_GET(self):
+        cache = getattr(self.server.app, 'frame_cache', None)
+        if cache is not None and self.is_frame_path():
+            return cache.serve_get(self)
+        self.exchange()
+
+    def do_PUT(self):
+        cache = getattr(self.server.app, 'frame_cache', None)
+        if cache is not None and self.is_frame_path():
+            return cache.serve_put(self)
+        self.exchange()
+
+    def do_DELETE(self):
+        cache = getattr(self.server.app, 'frame_cache', None)
+        if cache is not None and self.is_frame_path():
+            return cache.serve_delete(self)
+        self.exchange()
+
+    def do_POST(self):
+        self.exchange()
 
     def exchange(self):
         try:
@@ -410,14 +463,25 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return
 
-    do_GET = do_POST = do_PUT = exchange
-
     def log_message(self, _format, *args):
         pass
 
 
+class FrameHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # A slow or abandoned peer resetting a paused frame transfer is
+        # expected; swallow that traceback but keep reporting other faults.
+        import sys
+        if isinstance(sys.exc_info()[1],
+                      (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def server(app, host, port):
-    http = ThreadingHTTPServer((host, port), Handler)
+    http = FrameHTTPServer((host, port), Handler)
     http.app = app
     return http
 
@@ -427,6 +491,9 @@ def main():
     commands = parser.add_subparsers(dest='mode', required=True)
     node = commands.add_parser('node')
     node.add_argument('db')
+    node.add_argument('--frame-dir', help='directory holding the frame cache')
+    node.add_argument('--frame-budget', type=int,
+                      help='frame cache disk quota in bytes (1..16 MiB)')
     gateway = commands.add_parser('gateway')
     gateway.add_argument('old')
     gateway.add_argument('new')
@@ -435,7 +502,16 @@ def main():
         command.add_argument('--host', default='127.0.0.1')
         command.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
-    app = Node(args.db) if args.mode == 'node' else Gateway(args.old, args.new, args.phase)
+    if args.mode == 'node':
+        if (args.frame_dir is None) != (args.frame_budget is None):
+            parser.error('--frame-dir and --frame-budget must be given together')
+        if args.frame_budget is not None and not (
+                1 <= args.frame_budget <= 16 << 20):
+            parser.error('--frame-budget must be between 1 byte and 16 MiB')
+        app = Node(args.db, frame_dir=args.frame_dir,
+                   frame_budget=args.frame_budget)
+    else:
+        app = Gateway(args.old, args.new, args.phase)
     with server(app, args.host, args.port) as http:
         http.serve_forever()
 
