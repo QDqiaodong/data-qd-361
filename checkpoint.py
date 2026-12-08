@@ -1,6 +1,21 @@
-"""Monotonic renderer checkpoints and an online store cutover gateway."""
+"""Monotonic renderer checkpoints and an online store cutover gateway.
+
+Each job carries a generation (epoch).  Epoch 0 is the original
+generation: ``PUT /jobs/<id>`` may still submit ``{"frame": n}`` or
+``{"frame": n, "epoch": 0}``.  A successful ``POST /handoff/<id>`` with the
+current epoch advances the job to the next epoch (0..255) and returns the
+checkpoint that was authoritative at the handoff instant.  Afterwards every
+write must name the current epoch; writes with a missing or stale epoch are
+rejected with HTTP 409 ``stale_epoch`` so a late old-worker write can never
+cover the handoff successor's progress.
+
+The gateway keeps its routing lock only for control-plane transitions
+(mirror/promote/handoff).  Job reads and writes run on independent worker
+threads without that lock, so a storage node that pauses one write cannot
+block reads or handoffs for other jobs.
+"""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,12 +24,24 @@ from pathlib import Path
 import re
 import sqlite3
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Condition, Lock
 
 JOB = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 MAX_ROWS = 4096
 MAX_BODY = 1 << 20
 MAX_FRAME = (1 << 63) - 1
+MAX_EPOCH = 255
+
+# Upstream calls bound a truly dead node, but the acceptance harness may hold
+# a gated write's reply for the duration of a handoff interleaving.  The
+# paused call must never serialize other traffic (the gateway does not hold
+# its routing lock across data-plane calls); a generous timeout lets an
+# already-committed old write deliver its original success when its gate is
+# released.
+try:
+    UPSTREAM_TIMEOUT = float(os.environ.get('CHECKPOINT_UPSTREAM_TIMEOUT', '120'))
+except ValueError:
+    UPSTREAM_TIMEOUT = 120.0
 
 
 class Rejected(ValueError):
@@ -29,57 +56,40 @@ def progress(value):
     return value
 
 
-def job_advance(body):
-    if type(body) is not dict or body.keys() != {'frame'}:
+def epoch(value):
+    if type(value) is not int or not 0 <= value <= MAX_EPOCH:
+        raise Rejected(400, 'invalid epoch')
+    return value
+
+
+def parse_job_body(body):
+    """Validate a ``PUT /jobs/<job>`` body.
+
+    Returns ``(frame, submitted_epoch)`` where ``submitted_epoch`` is ``None``
+    when the legacy frame-only form was used.
+    """
+    if type(body) is not dict or 'frame' not in body or not set(body) <= {'frame', 'epoch'}:
         raise Rejected(400, 'expected a frame field')
-    return progress(body['frame'])
+    frame = progress(body['frame'])
+    submitted = epoch(body['epoch']) if 'epoch' in body else None
+    return frame, submitted
 
 
-class Node:
-    def __init__(self, path):
-        self.path = path
-        with closing(self.connect()) as conn, conn:
-            conn.execute('PRAGMA journal_mode=WAL')
-            conn.execute('CREATE TABLE IF NOT EXISTS state (job TEXT PRIMARY KEY, frame INTEGER NOT NULL)')
-
-    def connect(self):
-        return sqlite3.connect(self.path, timeout=3)
-
-    def dispatch(self, method, path, body):
-        with closing(self.connect()) as conn, conn:
-            if path == '/snapshot' and method == 'GET':
-                return dict(conn.execute('SELECT job, frame FROM state'))
-            if path == '/snapshot' and method == 'PUT':
-                if (type(body) is not dict or len(body) > MAX_ROWS
-                        or any(not JOB.fullmatch(key) for key in body)):
-                    raise Rejected(400, 'invalid snapshot')
-                rows = [(key, progress(value)) for key, value in body.items()]
-                conn.execute('DELETE FROM state')
-                conn.executemany('INSERT INTO state VALUES (?,?)', rows)
-                return {'jobs': len(rows)}
-            job = job_path(path)
-            if method == 'GET':
-                frame = lookup(conn, job)
-                if frame is None:
-                    raise Rejected(404, 'unknown job')
-                return {'frame': frame}
-            if method != 'PUT':
-                raise Rejected(405, 'method unavailable')
-            frame = job_advance(body)
-            conn.execute('BEGIN IMMEDIATE')
-            before = lookup(conn, job)
-            if before is not None and frame < before:
-                raise Rejected(409, 'checkpoint would move backwards')
-            if before is None and conn.execute('SELECT count(*) FROM state').fetchone()[0] >= MAX_ROWS:
-                raise Rejected(507, 'job capacity reached')
-            conn.execute('INSERT INTO state VALUES (?,?) ON CONFLICT(job) DO UPDATE SET frame=excluded.frame',
-                         (job, frame))
-            return {'frame': frame}
+def parse_handoff_body(body):
+    if type(body) is not dict or 'epoch' not in body:
+        raise Rejected(400, 'invalid epoch')
+    return epoch(body['epoch'])
 
 
-def lookup(conn, job):
-    row = conn.execute('SELECT frame FROM state WHERE job=?', (job,)).fetchone()
-    return row[0] if row else None
+def snapshot_value(value):
+    """A snapshot cell is either a bare frame (epoch 0) or a full state."""
+    if type(value) is int:
+        return progress(value), 0
+    if type(value) is dict and 'frame' in value and set(value) <= {'frame', 'epoch'}:
+        frame = progress(value['frame'])
+        generation = epoch(value['epoch']) if 'epoch' in value else 0
+        return frame, generation
+    raise Rejected(400, 'invalid snapshot')
 
 
 def job_path(path):
@@ -89,8 +99,111 @@ def job_path(path):
     return path[len(prefix):]
 
 
-def request(endpoint, method, path, body=None):
-    conn = HTTPConnection(endpoint, timeout=3)
+def handoff_path(path):
+    prefix = '/handoff/'
+    if not path.startswith(prefix) or not JOB.fullmatch(path[len(prefix):]):
+        raise Rejected(404, 'unknown endpoint')
+    return path[len(prefix):]
+
+
+def lookup_state(conn, job):
+    row = conn.execute('SELECT frame, epoch FROM state WHERE job=?', (job,)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+class Node:
+    def __init__(self, path):
+        self.path = path
+        with closing(self.connect()) as conn, conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('CREATE TABLE IF NOT EXISTS state ('
+                         'job TEXT PRIMARY KEY, frame INTEGER NOT NULL, '
+                         'epoch INTEGER NOT NULL DEFAULT 0)')
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(state)')}
+            if 'epoch' not in columns:
+                # Database files created by the pre-handoff schema.
+                conn.execute('ALTER TABLE state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0')
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=3)
+
+    def dispatch(self, method, path, body):
+        with closing(self.connect()) as conn, conn:
+            if path == '/snapshot' and method == 'GET':
+                return dict(conn.execute('SELECT job, frame FROM state'))
+            if path == '/snapshot-state' and method == 'GET':
+                return {job: {'frame': frame, 'epoch': generation}
+                        for job, frame, generation in conn.execute(
+                            'SELECT job, frame, epoch FROM state')}
+            if path == '/snapshot' and method == 'PUT':
+                if (type(body) is not dict or len(body) > MAX_ROWS
+                        or any(not JOB.fullmatch(key) for key in body)):
+                    raise Rejected(400, 'invalid snapshot')
+                rows = []
+                for key, value in body.items():
+                    frame, generation = snapshot_value(value)
+                    rows.append((key, frame, generation))
+                conn.execute('DELETE FROM state')
+                conn.executemany('INSERT INTO state VALUES (?, ?, ?)', rows)
+                return {'jobs': len(rows)}
+            if path.startswith('/handoff/'):
+                job = handoff_path(path)
+                if method == 'GET':
+                    state = lookup_state(conn, job)
+                    if state is None:
+                        raise Rejected(404, 'unknown job')
+                    frame, generation = state
+                    return {'epoch': generation, 'frame': frame}
+                if method != 'POST':
+                    raise Rejected(405, 'method unavailable')
+                requested = parse_handoff_body(body)
+                conn.execute('BEGIN IMMEDIATE')
+                state = lookup_state(conn, job)
+                if state is None:
+                    raise Rejected(404, 'unknown job')
+                frame, current = state
+                if requested != current:
+                    raise Rejected(409, 'stale_epoch')
+                if current >= MAX_EPOCH:
+                    raise Rejected(409, 'epoch_limit')
+                next_epoch = current + 1
+                conn.execute('UPDATE state SET epoch=? WHERE job=?', (next_epoch, job))
+                return {'epoch': next_epoch, 'frame': frame}
+            job = job_path(path)
+            if method == 'GET':
+                state = lookup_state(conn, job)
+                if state is None:
+                    raise Rejected(404, 'unknown job')
+                return {'frame': state[0]}
+            if method != 'PUT':
+                raise Rejected(405, 'method unavailable')
+            frame, submitted = parse_job_body(body)
+            conn.execute('BEGIN IMMEDIATE')
+            state = lookup_state(conn, job)
+            if state is None:
+                if conn.execute('SELECT count(*) FROM state').fetchone()[0] >= MAX_ROWS:
+                    raise Rejected(507, 'job capacity reached')
+                if submitted is not None and submitted != 0:
+                    # A generation that never existed cannot create a job.
+                    raise Rejected(409, 'stale_epoch')
+                conn.execute('INSERT INTO state VALUES (?, ?, ?)',
+                             (job, frame, submitted if submitted is not None else 0))
+                return {'frame': frame}
+            before, current_epoch = state
+            if submitted is None:
+                # Legacy frame-only writes are only valid for epoch-0 jobs.
+                if current_epoch != 0:
+                    raise Rejected(409, 'stale_epoch')
+            elif submitted != current_epoch:
+                raise Rejected(409, 'stale_epoch')
+            if frame < before:
+                raise Rejected(409, 'checkpoint would move backwards')
+            conn.execute('UPDATE state SET frame=? WHERE job=?', (frame, job))
+            return {'frame': frame}
+
+
+def request(endpoint, method, path, body=None, timeout=UPSTREAM_TIMEOUT):
+    conn = HTTPConnection(endpoint, timeout=timeout)
     try:
         data = json.dumps(body).encode() if body is not None else None
         conn.request(method, path, data, {'Content-Type': 'application/json'})
@@ -113,10 +226,60 @@ def upstream(endpoint, method, path, body=None):
     return result
 
 
+class PhaseGate:
+    """Reader/writer gate around routing phases.
+
+    Data-plane requests hold a *shared* lease for their whole upstream call,
+    so many writes/reads run concurrently and one request paused on a slow
+    node does not block anyone else.  Routing transitions (mirror/promote)
+    take the *exclusive* lease: they wait for in-flight data calls to drain
+    and then block new ones while the phase is compared and atomically
+    replaced.  This makes the phase flip linearizable with respect to job
+    writes without serializing the data plane.
+    """
+
+    def __init__(self):
+        self._cond = Condition(Lock())
+        self._readers = 0
+        self._writer = False
+
+    @contextmanager
+    def shared(self):
+        with self._cond:
+            while self._writer:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self):
+        with self._cond:
+            while self._writer or self._readers:
+                self._cond.wait()
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
 class Gateway:
     def __init__(self, old, new, phase_path):
         self.old, self.new, self.phase_path = old, new, phase_path
-        self.lock = Lock()
+        # Serializes control-plane decisions only.  Data-plane requests never
+        # take this lock, so a paused upstream write cannot stall reads or
+        # handoffs for unrelated jobs.
+        self.control_lock = Lock()
+        # Coordinates data-plane leases with mirror/promote phase switches.
+        self.phase_gate = PhaseGate()
         try:
             self.phase = phase_path.read_text().strip()
         except FileNotFoundError:
@@ -135,33 +298,73 @@ class Gateway:
                 pending.unlink(missing_ok=True)
         self.phase = phase
 
+    def canonical_endpoint(self, phase=None):
+        phase = self.phase if phase is None else phase
+        return self.new if phase == 'target' else self.old
+
+    def mirror(self):
+        with self.phase_gate.exclusive():
+            if self.phase == 'target':
+                raise Rejected(409, 'target is already authoritative')
+            snapshot = upstream(self.old, 'GET', '/snapshot-state')
+            upstream(self.new, 'PUT', '/snapshot', snapshot)
+            self.record_phase('dual')
+            return {'phase': self.phase, 'jobs': len(snapshot)}
+
+    def promote(self):
+        with self.phase_gate.exclusive():
+            if self.phase != 'dual':
+                raise Rejected(409, 'mirroring is required')
+            source = upstream(self.old, 'GET', '/snapshot-state')
+            if source != upstream(self.new, 'GET', '/snapshot-state'):
+                raise Rejected(409, 'checkpoint snapshots diverged')
+            self.record_phase('target')
+            return {'phase': self.phase, 'jobs': len(source)}
+
+    def handoff(self, method, path, body):
+        handoff_path(path)  # validate job id / path shape -> 404
+        if method == 'GET':
+            return upstream(self.canonical_endpoint(), 'GET', path)
+        if method != 'POST':
+            raise Rejected(405, 'method unavailable')
+        # Format validation precedes the phase gate: a malformed epoch is 400
+        # even while mirroring is in progress.
+        requested = parse_handoff_body(body)
+        with self.control_lock:
+            if self.phase == 'dual':
+                raise Rejected(409, 'handoff_during_mirror')
+            endpoint = self.canonical_endpoint()
+            return upstream(endpoint, 'POST', path, {'epoch': requested})
+
     def dispatch(self, method, path, body):
-        with self.lock:
-            if method == 'GET' and path == '/phase':
-                return {'phase': self.phase}
-            if method == 'POST' and path == '/mirror':
-                if self.phase == 'target':
-                    raise Rejected(409, 'target is already authoritative')
-                snapshot = upstream(self.old, 'GET', '/snapshot')
-                upstream(self.new, 'PUT', '/snapshot', snapshot)
-                self.record_phase('dual')
-                return {'phase': self.phase, 'jobs': len(snapshot)}
-            if method == 'POST' and path == '/promote':
-                if self.phase != 'dual':
-                    raise Rejected(409, 'mirroring is required')
-                source = upstream(self.old, 'GET', '/snapshot')
-                if source != upstream(self.new, 'GET', '/snapshot'):
-                    raise Rejected(409, 'checkpoint snapshots diverged')
-                self.record_phase('target')
-                return {'phase': self.phase, 'jobs': len(source)}
-            job_path(path)
-            if method not in ('GET', 'PUT'):
-                raise Rejected(405, 'method unavailable')
-            if method == 'PUT':
-                job_advance(body)
-            canonical = self.new if self.phase == 'target' else self.old
+        if method == 'GET' and path == '/phase':
+            return {'phase': self.phase}
+        if method == 'POST' and path == '/mirror':
+            with self.control_lock:
+                return self.mirror()
+        if method == 'POST' and path == '/promote':
+            with self.control_lock:
+                return self.promote()
+        if path.startswith('/handoff/'):
+            if method == 'GET':
+                with self.phase_gate.shared():
+                    return self.handoff(method, path, body)
+            # POST handoff is a control-plane transition check and takes the
+            # control lock inside handoff(); it must not take a shared lease
+            # that an exclusive mirror/promote could wait on while holding
+            # that same control lock.
+            return self.handoff(method, path, body)
+
+        job = job_path(path)
+        if method not in ('GET', 'PUT'):
+            raise Rejected(405, 'method unavailable')
+        if method == 'PUT':
+            parse_job_body(body)  # local format validation -> 400
+        with self.phase_gate.shared():
+            phase = self.phase
+            canonical = self.canonical_endpoint(phase)
             result = upstream(canonical, method, path, body)
-            if self.phase == 'dual' and method == 'PUT':
+            if phase == 'dual' and method == 'PUT':
                 try:
                     mirrored = upstream(self.new, method, path, body)
                     if mirrored != result:
