@@ -403,24 +403,35 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split('?', 1)[0]
         return path.startswith('/frames/')
 
+    def is_bundle_path(self):
+        path = self.path.split('?', 1)[0]
+        return path.startswith('/shot-bundles/')
+
     def handle_expect_100(self):
-        # Frame PUTs send their own 100 Continue only after the cache has
-        # reserved the requested capacity (and answer 507 without one when it
-        # cannot).  Every other endpoint keeps the standard automatic 100.
-        if self.is_frame_path():
+        # Frame and shot-bundle PUTs send their own 100 Continue only after
+        # the cache has reserved the requested capacity (and answer an error
+        # without one when it cannot).  Every other endpoint keeps the
+        # standard automatic 100.
+        if self.is_frame_path() or self.is_bundle_path():
             return True
         return super().handle_expect_100()
 
     def do_GET(self):
         cache = getattr(self.server.app, 'frame_cache', None)
-        if cache is not None and self.is_frame_path():
-            return cache.serve_get(self)
+        if cache is not None:
+            if self.is_frame_path():
+                return cache.serve_get(self)
+            if self.is_bundle_path():
+                return cache.serve_bundle_get(self)
         self.exchange()
 
     def do_PUT(self):
         cache = getattr(self.server.app, 'frame_cache', None)
-        if cache is not None and self.is_frame_path():
-            return cache.serve_put(self)
+        if cache is not None:
+            if self.is_frame_path():
+                return cache.serve_put(self)
+            if self.is_bundle_path():
+                return cache.serve_bundle_put(self)
         self.exchange()
 
     def do_DELETE(self):
