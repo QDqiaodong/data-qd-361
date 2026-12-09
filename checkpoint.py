@@ -23,8 +23,14 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from tempfile import NamedTemporaryFile
 from threading import Condition, Lock
+
+# Allow launching the script by absolute path (including ``python -I`` from a
+# test harness) so the lazy ``frame_cache`` / ``shot_bundle`` imports resolve
+# next to this file.  When imported as a module this is already on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 JOB = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 MAX_ROWS = 4096
@@ -112,7 +118,8 @@ def lookup_state(conn, job):
 
 
 class Node:
-    def __init__(self, path, frame_dir=None, frame_budget=None):
+    def __init__(self, path, frame_dir=None, frame_budget=None,
+                 frame_next_dir=None):
         self.path = path
         self.frame_cache = None
         with closing(self.connect()) as conn, conn:
@@ -127,7 +134,8 @@ class Node:
         if frame_dir is not None:
             from frame_cache import FrameCache
             self.frame_cache = FrameCache(frame_dir, frame_budget,
-                                          self.checkpoint_frame, self.path)
+                                          self.checkpoint_frame, self.path,
+                                          next_dir=frame_next_dir)
 
     def checkpoint_frame(self, job):
         """Current checkpoint for a job, or None when the job is unknown."""
@@ -407,6 +415,10 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split('?', 1)[0]
         return path.startswith('/shot-bundles/')
 
+    def is_volume_path(self):
+        path = self.path.split('?', 1)[0]
+        return path == '/frame-volume'
+
     def handle_expect_100(self):
         # Frame and shot-bundle PUTs send their own 100 Continue only after
         # the cache has reserved the requested capacity (and answer an error
@@ -419,6 +431,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         cache = getattr(self.server.app, 'frame_cache', None)
         if cache is not None:
+            if self.is_volume_path():
+                return cache.serve_volume_get(self)
             if self.is_frame_path():
                 return cache.serve_get(self)
             if self.is_bundle_path():
@@ -441,6 +455,9 @@ class Handler(BaseHTTPRequestHandler):
         self.exchange()
 
     def do_POST(self):
+        cache = getattr(self.server.app, 'frame_cache', None)
+        if cache is not None and self.is_volume_path():
+            return cache.serve_volume_post(self)
         self.exchange()
 
     def exchange(self):
@@ -505,6 +522,9 @@ def main():
     node.add_argument('--frame-dir', help='directory holding the frame cache')
     node.add_argument('--frame-budget', type=int,
                       help='frame cache disk quota in bytes (1..16 MiB)')
+    node.add_argument('--frame-next-dir',
+                      help='initially empty replacement medium for an online '
+                           'frame-volume migration')
     gateway = commands.add_parser('gateway')
     gateway.add_argument('old')
     gateway.add_argument('new')
@@ -519,8 +539,17 @@ def main():
         if args.frame_budget is not None and not (
                 1 <= args.frame_budget <= 16 << 20):
             parser.error('--frame-budget must be between 1 byte and 16 MiB')
+        if args.frame_next_dir is not None and args.frame_dir is None:
+            parser.error('--frame-next-dir requires --frame-dir and '
+                         '--frame-budget (an enabled frame cache)')
+        if args.frame_next_dir is not None and \
+                Path(args.frame_next_dir).resolve() == \
+                Path(args.frame_dir).resolve():
+            parser.error('--frame-next-dir must name a different directory '
+                         'from --frame-dir')
         app = Node(args.db, frame_dir=args.frame_dir,
-                   frame_budget=args.frame_budget)
+                   frame_budget=args.frame_budget,
+                   frame_next_dir=args.frame_next_dir)
     else:
         app = Gateway(args.old, args.new, args.phase)
     with server(app, args.host, args.port) as http:
