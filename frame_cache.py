@@ -53,9 +53,11 @@ class FrameError(Exception):
 
 
 class PendingUpload:
-    __slots__ = ('key', 'digest', 'size', 'token', 'idempotent', 'stage_path')
+    __slots__ = ('key', 'digest', 'size', 'token', 'idempotent',
+                 'stage_path', 'repair')
 
-    def __init__(self, key, digest, size, token, idempotent, stage_path=None):
+    def __init__(self, key, digest, size, token, idempotent,
+                 stage_path=None, repair=False):
         self.key = key
         self.digest = digest
         self.size = size
@@ -68,6 +70,10 @@ class PendingUpload:
         # reservation was made), so a volume cutover after 100 Continue does
         # not make the handler look in the new active staging directory.
         self.stage_path = stage_path
+        # True when this upload is the single in-flight repair of a damaged
+        # blob: its spool replaces the damaged payload instead of adding new
+        # content, so the damaged blob's charge moves onto the spool.
+        self.repair = repair
 
 
 def parse_frame_path(path):
@@ -132,6 +138,16 @@ class FrameCache:
         self._readers = {}                     # digest -> open downloads
         self._approved = {}                    # digest -> pinning uploads
         self._staging = {}                     # token -> (digest, size, path)
+        # Digests whose registered payload is damaged (missing, wrong length
+        # or content that no longer matches the recorded digest).  The rows,
+        # frame keys, recorded size and quota charge are all retained until a
+        # repair restores the bytes or the last registration is deleted.
+        self._damaged = set()
+        # Single-flight repairs keyed by damaged digest.  An ordinary PUT
+        # repair and a bundle import that restores the same damaged content
+        # both claim the digest here; any competing repair, a bundle import
+        # touching it or a delete of one of its registrations gets frame_busy.
+        self._repairs = set()
         # One bundle import at a time; None when no PUT /shot-bundles is
         # active.  Bundle GETs are not serialized with anything.
         self._bundle_busy = False
@@ -190,6 +206,12 @@ class FrameCache:
             conn.execute('CREATE TABLE IF NOT EXISTS frames ('
                          'job TEXT NOT NULL, frame INTEGER NOT NULL, '
                          'digest TEXT NOT NULL, PRIMARY KEY (job, frame))')
+            # Payloads whose on-disk bytes no longer match their registration
+            # (missing file, wrong length or wrong digest).  The blob and
+            # frame rows are kept so the registrations, recorded size and
+            # quota charge survive a restart while the content is repaired.
+            conn.execute('CREATE TABLE IF NOT EXISTS frame_damage ('
+                         'digest TEXT PRIMARY KEY)')
             # Single-row table recording which medium is authoritative.  It
             # lives in the node database that is never moved, so a restart
             # carrying only the replacement medium still reports ``next``.
@@ -226,7 +248,17 @@ class FrameCache:
                     pass
 
     def _recover(self):
-        """Purge interrupted uploads and reconcile the active blob directory."""
+        """Purge interrupted uploads and reconcile the active blob directory.
+
+        Every registered blob is verified against its recorded size and
+        digest.  A missing file, a length mismatch or different content means
+        the node stopped after an equal-length (or other) corruption: the
+        blob and frame rows, the recorded size and the quota charge are all
+        retained and the digest is marked damaged, so reads answer
+        ``frame_damaged`` instead of silently delivering wrong bytes and a
+        repair can restore every registration sharing that content.  Unknown
+        files (renamed but never committed) are still reclaimed.
+        """
         # Every spool directory may hold bytes from transfers interrupted by
         # the kill: pre-cutover uploads spooled on the original medium and
         # post-cutover ones on the active medium.  Reopening purges all of
@@ -251,27 +283,52 @@ class FrameCache:
             # Renamed but never committed (or otherwise unknown): reclaim it.
             if digest not in blobs:
                 entry.unlink()
-        missing = [digest for digest in blobs if digest not in on_disk]
-        if missing:
-            with closing(self._connect()) as conn, conn:
-                conn.executemany('DELETE FROM frames WHERE digest=?',
-                                 ((digest,) for digest in missing))
-                conn.executemany('DELETE FROM blobs WHERE digest=?',
-                                 ((digest,) for digest in missing))
-            blobs = {digest: size for digest, size in blobs.items()
-                     if digest in on_disk}
-            registered = {key: digest for key, digest in registered.items()
-                          if digest in blobs}
+        damaged = set()
+        for digest, size in blobs.items():
+            if not self._blob_matches_locked(active_blob_dir / digest,
+                                             digest, size):
+                damaged.add(digest)
+        with closing(self._connect()) as conn, conn:
+            # The damage table is rebuilt from what the medium actually
+            # contains: a successful repair committed before the kill healed
+            # the digest, while a new corruption is recorded durably.
+            conn.execute('DELETE FROM frame_damage')
+            conn.executemany('INSERT INTO frame_damage VALUES (?)',
+                             ((digest,) for digest in damaged))
         self._blobs = blobs
         self._frames = registered
+        self._damaged = damaged
         for directory in (self.blob_dir, self.stage_dir):
             try:
                 self._fsync_dir(directory)
             except OSError:
                 pass
 
+    @staticmethod
+    def _blob_matches_locked(path, digest, size):
+        """True when the blob file exists, has the recorded length and digest."""
+        try:
+            if path.stat().st_size != size:
+                return False
+            hasher = hashlib.sha256()
+            with open(path, 'rb') as handle:
+                while True:
+                    chunk = handle.read(_CHUNK)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+            return hasher.hexdigest() == digest
+        except OSError:
+            return False
+
     def _used_locked(self):
-        return sum(self._blobs.values()) + \
+        # A repair moves the damaged blob's charge onto its spool for the
+        # duration of the repair, so the damaged blob itself is not counted
+        # while the repair spool is: the total charge stays exactly the
+        # recorded one and repairing a cache-filling damaged body needs no
+        # second quota for the same content.
+        return sum(size for digest, size in self._blobs.items()
+                   if digest not in self._repairs) + \
             sum(item[1] for item in self._staging.values()) + \
             sum(item[1] for item in self._bundle_staging.values())
 
@@ -290,6 +347,9 @@ class FrameCache:
             return
         if self._bundle_pins.get(digest, 0):
             return
+        if digest in self._repairs:
+            # The in-flight repair still owns the charge and the spool.
+            return
         if digest in self._frames.values():
             return
         try:
@@ -297,8 +357,11 @@ class FrameCache:
         except FileNotFoundError:
             pass
         del self._blobs[digest]
+        self._damaged.discard(digest)
         with closing(self._connect()) as conn, conn:
             conn.execute('DELETE FROM blobs WHERE digest=?', (digest,))
+            conn.execute('DELETE FROM frame_damage WHERE digest=?',
+                         (digest,))
 
     # ------------------------------------------------------------- admission
 
@@ -316,12 +379,34 @@ class FrameCache:
             current = self._frames.get(key)
             if current is not None:
                 if current != digest:
+                    # A different body may never overwrite an existing
+                    # registration, including a damaged one: the original
+                    # digest is the only accepted repair address.
                     raise FrameError(409, 'frame_conflict')
+                if digest in self._damaged:
+                    # Repairing the damaged content this key points at.  The
+                    # declared length must match the recorded body; everything
+                    # else (including the 100 Continue) follows the normal
+                    # upload rules.
+                    recorded = self._blobs[digest]
+                    if length != recorded:
+                        raise FrameError(400, 'invalid body length')
+                    if digest in self._repairs:
+                        raise FrameError(409, 'frame_busy')
+                    return self._begin_repair_locked(key, digest, length)
                 # Same key, same content: success without extra capacity.
                 self._approved[digest] = self._approved.get(digest, 0) + 1
                 pending = PendingUpload(key, digest, length, None, True)
                 self._uploads[key] = pending
                 return pending
+            # An unregistered key may never point at damaged content: the
+            # body cannot be verified from a healthy blob and the damaged
+            # registrations must be repaired through their own keys first.
+            # This stays 503 even while a repair of that content runs: the
+            # frame_busy contract only covers competing repairs, repairing
+            # bundles and deletes of the damaged registrations.
+            if digest in self._damaged:
+                raise FrameError(503, 'frame_damaged')
             # Distinct frame keys: a registered key with an idempotent
             # re-upload in flight is present in both maps but counts once.
             distinct_keys = len(self._frames.keys() | self._uploads.keys())
@@ -345,17 +430,49 @@ class FrameCache:
             self._uploads[key] = pending
             return pending
 
+    def _begin_repair_locked(self, key, digest, length):
+        """Reserve the single in-flight repair slot for a damaged digest.
+
+        The repair spool takes over the damaged blob's recorded charge (see
+        :meth:`_used_locked`), so repairing content that fills the whole
+        cache needs no additional quota.  No approval pin is created: the
+        repair claim itself keeps the damaged blob from being reclaimed and
+        serializes competing repairs and deletes.
+        """
+        token = uuid4().hex
+        stage_path = self.stage_dir / token
+        descriptor = os.open(stage_path,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(descriptor)
+        self._staging[token] = (digest, length, stage_path)
+        self._repairs.add(digest)
+        pending = PendingUpload(key, digest, length, token, False,
+                                stage_path, repair=True)
+        self._uploads[key] = pending
+        self._cond.notify_all()
+        return pending
+
     def abort_put(self, pending, stage_file=None):
         if stage_file is not None and not stage_file.closed:
             stage_file.close()
         with self._cond:
             self._uploads.pop(pending.key, None)
-            self._drop_approval_locked(pending.digest)
+            if pending.repair:
+                # A failed or interrupted repair changes nothing: the damaged
+                # registrations stay damaged and their recorded charge moves
+                # back from the spool onto the retained blob entry.
+                self._repairs.discard(pending.digest)
+            else:
+                self._drop_approval_locked(pending.digest)
             if pending.token is not None:
                 entry = self._staging.pop(pending.token, None)
                 if entry is not None:
                     _digest, _size, stage_path = entry
-                    self._best_effort_unlink(stage_path)
+                else:
+                    # A failed commit already removed the map entry: the
+                    # spool path on the pending upload still names the orphan.
+                    stage_path = pending.stage_path
+                self._best_effort_unlink(stage_path)
                 self._cond.notify_all()
 
     def commit_put(self, pending, stage_file):
@@ -367,6 +484,10 @@ class FrameCache:
             with self._cond:
                 if self._uploads.get(pending.key) is not pending:
                     raise FrameError(500, 'upload state lost')
+                if pending.repair:
+                    self._commit_repair_locked(pending, stage_file)
+                    self._cond.notify_all()
+                    return
                 new_blob = False
                 if pending.token is not None:
                     _digest, size, stage_path = \
@@ -391,6 +512,78 @@ class FrameCache:
         finally:
             if stage_file is not None and not stage_file.closed:
                 stage_file.close()
+
+    def _commit_repair_locked(self, pending, stage_file):
+        """Atomically replace one damaged blob and heal every registration.
+
+        All frame keys sharing the digest keep their rows: clearing the
+        damage marker makes each of them readable again, and the repair spool
+        becomes the content-addressed blob while keeping the same recorded
+        size and quota charge.
+        """
+        digest = pending.digest
+        _d, size, stage_path = self._staging.pop(pending.token)
+        self._replace_blob_locked(digest, size, stage_path, stage_file)
+        with closing(self._connect()) as conn, conn:
+            conn.execute('DELETE FROM frame_damage WHERE digest=?',
+                         (digest,))
+        self._damaged.discard(digest)
+        self._repairs.discard(digest)
+        self._uploads.pop(pending.key, None)
+
+    def _replace_blob_locked(self, digest, size, stage_path, handle=None):
+        """Overwrite the active medium's blob for ``digest`` from a repair.
+
+        Unlike :meth:`_publish_stage_file`, the digest already owns a
+        (damaged) blob row, so this always replaces the payload instead of
+        treating the stored content as a concurrent winner.  When the spool
+        lives on another medium (or the original one is detached) the bytes
+        are copied through the still-open handle via a temp file and an
+        atomic rename on the active medium.
+        """
+        target = self.blob_dir / digest
+        if handle is not None and not handle.closed:
+            try:
+                handle.flush()
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        try:
+            os.replace(stage_path, target)
+            self._fsync_dir(self.blob_dir)
+            return
+        except OSError:
+            pass
+        temporary = self.stage_dir / ('.rep-' + uuid4().hex)
+        close_source = False
+        try:
+            if handle is not None and not handle.closed:
+                handle.flush()
+                handle.seek(0)
+                source = handle
+            else:
+                source = open(stage_path, 'rb')
+                close_source = True
+            try:
+                with open(temporary, 'wb') as output:
+                    while True:
+                        chunk = source.read(_CHUNK)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+            finally:
+                if close_source:
+                    source.close()
+            if temporary.stat().st_size != size:
+                raise OSError('repair blob length mismatch')
+            os.replace(temporary, target)
+            self._fsync_dir(self.blob_dir)
+        except OSError:
+            self._best_effort_unlink(temporary)
+            raise
+        self._best_effort_unlink(stage_path)
 
     # ------------------------------------------------------------ shot bundles
 
@@ -419,6 +612,13 @@ class FrameCache:
                     'WHERE f.job=? ORDER BY f.frame', (job,)).fetchall()
                 records = [(frame_no, digest, size)
                            for frame_no, digest, size in registered]
+                # A job whose export would include a damaged registration can
+                # never answer 200 with a partial bundle: refuse the whole
+                # snapshot before any response byte is sent.
+                if any(digest in self._damaged
+                       for _frame_no, digest, _size in records):
+                    conn.rollback()
+                    raise FrameError(503, 'frame_damaged')
                 # Pin every distinct blob for the lifetime of the streaming
                 # response: a delete racing the export must keep delivering
                 # the original bytes and keep charging the held content.
@@ -600,7 +800,12 @@ class FrameCache:
                     # meantime; a later convergence round prunes any target
                     # copy, so simply skip the vanished source.
                     still_wanted = self._blobs.get(digest) == size
-                if not still_wanted:
+                    # Damaged payloads (possibly missing on the medium) are
+                    # not copied: the cutover only moves readable content and
+                    # the damage marker travels in the shared database, so a
+                    # later repair writes straight onto the active medium.
+                    skip_damaged = digest in self._damaged
+                if not still_wanted or skip_damaged:
                     continue
                 try:
                     self._copy_blob_to_next(digest, size, next_blob,
@@ -614,11 +819,14 @@ class FrameCache:
                     return
                 # Convergence check: the blob map must be exactly the set we
                 # copied and every registered frame must have a correctly
-                # sized file on the replacement medium.
+                # sized file on the replacement medium.  Damaged frames are
+                # excluded: their rows and charge survive via the database.
                 if dict(self._blobs) != snapshot:
                     continue
                 ready = True
                 for (_job, _frame), digest in self._frames.items():
+                    if digest in self._damaged:
+                        continue
                     size = self._blobs.get(digest)
                     if size is None or not self._next_blob_ok(
                             next_blob, digest, size):
@@ -845,6 +1053,8 @@ class FrameCache:
                 digest = self._frames.get((job, frame))
                 if digest is None:
                     raise FrameError(404, 'frame_unavailable')
+                if digest in self._damaged:
+                    raise FrameError(503, 'frame_damaged')
                 blob_path = self.blob_dir / digest
                 download = open(blob_path, 'rb')
                 self._readers[digest] = self._readers.get(digest, 0) + 1
@@ -897,6 +1107,11 @@ class FrameCache:
                 digest = self._frames.get(key)
                 if digest is None:
                     raise FrameError(404, 'frame_unavailable')
+                if digest in self._repairs:
+                    # The single in-flight repair owns this content: deleting
+                    # one of its registrations would change what the repair
+                    # must heal, so the caller has to wait for it to finish.
+                    raise FrameError(409, 'frame_busy')
                 del self._frames[key]
                 with closing(self._connect()) as conn, conn:
                     conn.execute('DELETE FROM frames WHERE job=? AND frame=?',
@@ -990,6 +1205,10 @@ class FrameCache:
                             # medium while this import is still streaming, and
                             # publication may need to copy through the handle.
                             stage_file = bundle.open_stage(token)
+                            # Frames sharing one damaged body reuse one repair
+                            # spool: overwrite it from the start instead of
+                            # appending the identical payload a second time.
+                            stage_file.seek(0)
                             reader.stream_payload(length, hasher, stage_file)
                         else:
                             reader.stream_payload(
@@ -1043,6 +1262,9 @@ class _BundleImport:
         self.frame_numbers = set()
         self.spooled = {}        # token -> (digest, length, path)
         self.pins = {}           # digest -> pin count held by this import
+        # Damaged digests this import is restoring (one repair slot each),
+        # mapped to the spool token carrying the replacement bytes.
+        self.repairs = {}        # digest -> token
         self.total = HEADER_SIZE
         self.stage_files = {}    # token -> open handle
 
@@ -1068,7 +1290,23 @@ class _BundleImport:
             if len(self.records) >= MAX_RECORDS:
                 raise FrameError(400, 'invalid_bundle')
             token = None
-            if digest in self.cache._blobs:
+            if digest in self.cache._damaged:
+                # The bundle restores a damaged body already charged on this
+                # node.  Only one repair per damaged content may run, and the
+                # declared length must match the recorded body; its charge
+                # moves onto this import's spool, so no second quota is taken.
+                if digest in self.repairs:
+                    # A second record of the same bundle shares the content:
+                    # reuse the repair spool the first record already opened.
+                    token = self.repairs[digest]
+                elif digest in self.cache._repairs:
+                    raise FrameError(409, 'frame_busy')
+                else:
+                    if self.cache._blobs[digest] != length:
+                        raise FrameError(400, 'invalid_bundle')
+                    token = self._open_repair_spool(digest, length)
+                    self.repairs[digest] = token
+            elif digest in self.cache._blobs:
                 # Content already stored on this node: zero extra capacity.
                 self._pin_locked(digest)
             else:
@@ -1089,7 +1327,28 @@ class _BundleImport:
             self.records.append((frame, length, digest, token))
             return token
 
+    def _open_repair_spool(self, digest, length):
+        """Claim a damaged digest's repair slot and open its spool file."""
+        token = uuid4().hex
+        stage_path = self.cache.stage_dir / token
+        try:
+            descriptor = os.open(
+                stage_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(descriptor)
+        except OSError as exc:
+            raise FrameError(503, 'frame cache unavailable') from exc
+        self.cache._repairs.add(digest)
+        self.cache._bundle_staging[token] = (digest, length, stage_path)
+        self.spooled[token] = (digest, length, stage_path)
+        return token
+
     def open_stage(self, token):
+        # Two records may share a repair spool (frames sharing one damaged
+        # body): hand back the already-open handle instead of leaking it.
+        handle = self.stage_files.get(token)
+        if handle is not None and not handle.closed:
+            return handle
         _digest, _size, stage_path = self.spooled[token]
         handle = open(stage_path, 'r+b')
         self.stage_files[token] = handle
@@ -1121,6 +1380,10 @@ class _BundleImport:
                     self.cache._bundle_pins[digest] = global_remaining
                 else:
                     self.cache._bundle_pins.pop(digest, None)
+            # A rejected or interrupted import changes no damaged content:
+            # release every repair claim so ordinary PUTs can retry it.
+            for digest in self.repairs:
+                self.cache._repairs.discard(digest)
             self.cache._cond.notify_all()
 
     # ---------------------------------------------------------------- publish
@@ -1143,7 +1406,6 @@ class _BundleImport:
             if distinct_keys + len(self.records) > MAX_FRAME_KEYS:
                 raise FrameError(507, 'bundle_capacity')
             with closing(cache._connect()) as conn:
-                renamed = []
                 try:
                     conn.execute('BEGIN IMMEDIATE')
                     job_count = conn.execute(
@@ -1157,14 +1419,41 @@ class _BundleImport:
                             (job,)).fetchone() is not None:
                         raise FrameError(409, 'job_exists')
                     new_blobs = []
+                    healed = set()       # damaged digests already replaced
+                    replaced = []        # (blob path, spool path) for rollback
                     for _frame_no, length, digest, token in self.records:
+                        if digest in self.repairs and \
+                                self.repairs[digest] == token:
+                            if digest in healed:
+                                # Another record of the same shared body: its
+                                # blob was already replaced above; only its
+                                # frame row is still inserted below.
+                                continue
+                            # First record restoring a damaged body: replace
+                            # the damaged payload while keeping its blob row,
+                            # size and charge.  The damage marker is cleared in
+                            # the same transaction that creates the new job,
+                            # so the heal and the import take effect together.
+                            _d, _s, stage_path = self.spooled[token]
+                            handle = self.stage_files.get(token)
+                            cache._replace_blob_locked(
+                                digest, length, stage_path, handle)
+                            replaced.append((cache.blob_dir / digest,
+                                             stage_path))
+                            conn.execute(
+                                'DELETE FROM frame_damage WHERE digest=?',
+                                (digest,))
+                            healed.add(digest)
+                            continue
                         if digest in cache._blobs or \
                                 conn.execute(
                                     'SELECT 1 FROM blobs WHERE digest=?',
                                     (digest,)).fetchone() is not None:
-                            # Content already stored: discard this import's
-                            # duplicate spool instead of orphaning its bytes.
-                            if token is not None:
+                            # Content already stored (or a duplicate record of
+                            # a digest this same import just handled): discard
+                            # the duplicate spool instead of orphaning bytes.
+                            if token is not None and \
+                                    token not in self.repairs.values():
                                 _d, _s, stage_path = self.spooled[token]
                                 cache._best_effort_unlink(stage_path)
                             continue
@@ -1176,7 +1465,7 @@ class _BundleImport:
                             digest, length, stage_path, handle)
                         if published:
                             blob_path = cache.blob_dir / digest
-                            renamed.append((blob_path, stage_path))
+                            replaced.append((blob_path, stage_path))
                             cache._blobs[digest] = length
                             new_blobs.append((digest, length))
                     cache._fsync_dir(cache.blob_dir)
@@ -1193,14 +1482,17 @@ class _BundleImport:
                     conn.rollback()
                     # Undo every rename so a failed publish leaves no blob
                     # outside the staging area and no uncharged payload.
-                    renamed_digests = set()
-                    for blob_path, stage_path in reversed(renamed):
+                    replaced_digests = set()
+                    for blob_path, stage_path in reversed(replaced):
                         try:
                             os.replace(blob_path, stage_path)
                         except OSError:
-                            renamed_digests.add(blob_path.name)
-                    for digest in renamed_digests:
-                        cache._blobs.pop(digest, None)
+                            replaced_digests.add(blob_path.name)
+                    for digest in replaced_digests:
+                        # New blobs never made it into the database; a repaired
+                        # blob's row still exists, so only pop the former.
+                        if digest not in self.repairs:
+                            cache._blobs.pop(digest, None)
                     raise
             # Commit succeeded: publish the in-memory view and drop all
             # import-only state.  Pins on now-registered content are no
@@ -1212,6 +1504,11 @@ class _BundleImport:
                     handle.close()
             self.stage_files.clear()
             cache._bundle_pins.clear()
+            # The healed bodies become healthy at the same instant as the
+            # new job's frames become visible (same committed transaction).
+            for digest in self.repairs:
+                cache._damaged.discard(digest)
+                cache._repairs.discard(digest)
             cache._frames.update(
                 {(job, frame_no): digest
                  for frame_no, _length, digest, _token in self.records})
@@ -1219,4 +1516,5 @@ class _BundleImport:
             cache._cond.notify_all()
             self.spooled = {}
             self.pins = {}
+            self.repairs = {}
             return len(self.records)
