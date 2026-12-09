@@ -448,6 +448,16 @@ class Handler(BaseHTTPRequestHandler):
                 return cache.serve_bundle_put(self)
         self.exchange()
 
+    def do_PATCH(self):
+        cache = getattr(self.server.app, 'frame_cache', None)
+        # Local revisions exist only on a single-medium frame cache node;
+        # nodes without a cache, nodes carrying a replacement medium and
+        # gateways keep their original contract and route the method through
+        # the ordinary JSON dispatcher (a /frames path there is 404).
+        if cache is not None and self.is_frame_path() and cache.patch_enabled():
+            return cache.serve_patch(self)
+        self.exchange()
+
     def do_DELETE(self):
         cache = getattr(self.server.app, 'frame_cache', None)
         if cache is not None and self.is_frame_path():

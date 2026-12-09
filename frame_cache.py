@@ -21,6 +21,8 @@ by a slow peer cannot stall other cache operations or checkpoint traffic.
 from __future__ import annotations
 
 from contextlib import closing
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -40,6 +42,11 @@ MAX_FRAME_KEYS = 4096
 MIN_BUDGET = 1
 MAX_BUDGET = 16 << 20          # 16 MiB
 MAX_FRAME_BYTES = MAX_BODY     # 1 MiB
+# A PATCH replaces one in-frame interval; the decoded segment is between
+# 1 byte and 64 KiB.  Its JSON envelope (standard Base64 plus the five
+# fields) stays well below this bounded request size.
+MAX_PATCH_SEGMENT = 64 << 10
+MAX_PATCH_JSON_BYTES = 256 << 10
 _DIGEST_RE = re.compile(r'[0-9a-f]{64}')
 _FRAME_RE = re.compile(r'0|[1-9][0-9]*')
 _BUNDLE_RE = re.compile(r'/shot-bundles/([^/]+)')
@@ -74,6 +81,78 @@ class PendingUpload:
         # blob: its spool replaces the damaged payload instead of adding new
         # content, so the damaged blob's charge moves onto the spool.
         self.repair = repair
+
+
+class PendingPatch:
+    """One in-flight ``PATCH /frames/<job>/<frame>`` local revision.
+
+    The worker uploads only the decoded replacement segment (at most 64
+    KiB).  The request handler rebuilds the complete target frame's digest
+    by streaming the base bytes with the segment substituted (without ever
+    storing the full frame while the revision is a delta), verifies the
+    declared whole-frame digest and commits the segment as a small
+    content-addressed blob plus a ``frame_patches`` record.  The target key
+    occupies ``_uploads`` for the whole operation so concurrent
+    PUT/DELETE/PATCH on the same key follow the ordinary ``frame_busy``
+    rule.  A delta patch is later transparently promoted to an
+    independent full blob when its base medium is reclaimed.
+    """
+
+    __slots__ = ('key', 'base_key', 'base_digest', 'base_size', 'offset',
+                 'segment', 'seg_digest', 'seg_size', 'new_digest',
+                 'token', 'stage_path')
+
+    def __init__(self, key, base_key, base_digest, base_size, offset,
+                 segment, seg_digest, new_digest, token, stage_path):
+        self.key = key
+        self.base_key = base_key
+        self.base_digest = base_digest
+        self.base_size = base_size
+        self.offset = offset
+        self.segment = segment
+        self.seg_digest = seg_digest
+        self.seg_size = len(segment)
+        self.new_digest = new_digest
+        self.token = token
+        self.stage_path = stage_path
+
+
+def parse_patch_body(body):
+    """Validate the PATCH JSON document and return its typed fields.
+
+    Returns ``(base_frame, base_sha256, offset, segment, new_sha256)``.
+    Every malformed document is a 400 ``invalid_patch``; semantic range
+    checks that depend on the resolved base size happen in the cache.
+    """
+    if type(body) is not dict or set(body) != {
+            'base_frame', 'base_sha256', 'offset', 'data', 'sha256'}:
+        raise FrameError(400, 'invalid_patch')
+    base_frame = body['base_frame']
+    if type(base_frame) is not int or not 0 <= base_frame <= MAX_FRAME:
+        raise FrameError(400, 'invalid_patch')
+    base_sha = body['base_sha256']
+    if type(base_sha) is not str or not _DIGEST_RE.fullmatch(base_sha):
+        raise FrameError(400, 'invalid_patch')
+    offset = body['offset']
+    if type(offset) is not int or offset < 0:
+        raise FrameError(400, 'invalid_patch')
+    encoded = body['data']
+    if type(encoded) is not str or not encoded:
+        raise FrameError(400, 'invalid_patch')
+    try:
+        segment = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise FrameError(400, 'invalid_patch') from exc
+    # Re-encode canonically so url-safe alphabets, whitespace and missing
+    # padding are rejected: the contract is standard Base64.
+    if base64.b64encode(segment).decode('ascii') != encoded:
+        raise FrameError(400, 'invalid_patch')
+    if not 1 <= len(segment) <= MAX_PATCH_SEGMENT:
+        raise FrameError(400, 'invalid_patch')
+    new_sha = body['sha256']
+    if type(new_sha) is not str or not _DIGEST_RE.fullmatch(new_sha):
+        raise FrameError(400, 'invalid_patch')
+    return base_frame, base_sha, offset, segment, new_sha
 
 
 def parse_frame_path(path):
@@ -156,6 +235,17 @@ class FrameCache:
         self._bundle_pins = {}                 # digest -> import reference count
         # Bundle staging spool files: token -> (digest, size, path).
         self._bundle_staging = {}
+        # Confirmed PATCH revisions.  ``_patch_keys`` is the set of target
+        # keys created by a revision (they may never serve as a PATCH base);
+        # ``_patches`` maps each such key to its reconstruction record
+        # (base digest/key, interval, segment blob digest, new whole digest
+        # and total length).  Both are rebuilt from frame_patches on reopen so
+        # the restriction and delta reads survive a forced restart.  A
+        # revision whose ``new_digest`` already has a blob row has been
+        # promoted to an independent full frame and reads through the normal
+        # blob path.
+        self._patch_keys = set()
+        self._patches = {}
         # Optional callable invoked from a streaming response after each
         # write, mainly so tests can hold a download deterministically.
         self.stream_gate = None
@@ -212,6 +302,18 @@ class FrameCache:
             # quota charge survive a restart while the content is repaired.
             conn.execute('CREATE TABLE IF NOT EXISTS frame_damage ('
                          'digest TEXT PRIMARY KEY)')
+            # Confirmed PATCH revisions.  A row marks the target key as
+            # patch-origin, so a revision can never itself be used as a
+            # base; the target still owns a normal independent blob.  The
+            # base binding is recorded for diagnostics and publish-time
+            # revalidation.
+            conn.execute('CREATE TABLE IF NOT EXISTS frame_patches ('
+                         'job TEXT NOT NULL, frame INTEGER NOT NULL, '
+                         'base_job TEXT NOT NULL, base_frame INTEGER NOT NULL, '
+                         'base_sha256 TEXT NOT NULL, offset INTEGER NOT NULL, '
+                         'segment_digest TEXT NOT NULL, length INTEGER NOT NULL, '
+                         'new_sha256 TEXT NOT NULL, total_size INTEGER NOT NULL, '
+                         'PRIMARY KEY (job, frame))')
             # Single-row table recording which medium is authoritative.  It
             # lives in the node database that is never moved, so a restart
             # carrying only the replacement medium still reports ``next``.
@@ -271,6 +373,23 @@ class FrameCache:
             registered = {(job, frame): digest
                           for job, frame, digest in
                           conn.execute('SELECT job, frame, digest FROM frames')}
+            patch_rows = conn.execute(
+                'SELECT job, frame, base_job, base_frame, base_sha256, '
+                'offset, segment_digest, length, new_sha256, total_size '
+                'FROM frame_patches').fetchall()
+            patch_records = {}
+            for (pjob, pframe, bjob, bframe, bdigest, poffset,
+                 seg_digest, seg_len, new_digest, total_size) in patch_rows:
+                key = (pjob, pframe)
+                patch_records[key] = {
+                    'base_key': (bjob, bframe),
+                    'base_digest': bdigest,
+                    'offset': poffset,
+                    'seg_digest': seg_digest,
+                    'seg_size': seg_len,
+                    'new_digest': new_digest,
+                    'total_size': total_size,
+                }
         active_blob_dir = self.blob_dir
         try:
             on_disk = {entry.name: entry
@@ -298,11 +417,25 @@ class FrameCache:
         self._blobs = blobs
         self._frames = registered
         self._damaged = damaged
+        self._patches = patch_records
+        self._patch_keys = set(patch_records)
         for directory in (self.blob_dir, self.stage_dir):
             try:
                 self._fsync_dir(directory)
             except OSError:
                 pass
+
+    def patch_enabled(self):
+        """True when this single-medium node serves ``PATCH /frames/...``.
+
+        The local-revision contract is scoped to a cache node without an
+        online replacement medium: a node started with ``--frame-next-dir``
+        (and every gateway / non-cache node) keeps its original contract and
+        answers the new method through the ordinary JSON router (404 for a
+        ``/frames`` path there).
+        """
+        with self._cond:
+            return self.next_dir is None
 
     @staticmethod
     def _blob_matches_locked(path, digest, size):
@@ -352,6 +485,21 @@ class FrameCache:
             return
         if digest in self._frames.values():
             return
+        # A segment blob of a still-delta PATCH revision is referenced by the
+        # patch record even though no frame row names it.
+        if any(rec['seg_digest'] == digest
+               and rec['new_digest'] not in self._blobs
+               for rec in self._patches.values()):
+            return
+        # This blob may be the base of delta PATCH revisions whose target
+        # frames are still reconstructed from it.  Promote those revisions to
+        # independent full blobs before reclaiming the base; if promotion
+        # cannot fit the budget, keep the base so the revisions stay valid.
+        if any(rec['base_digest'] == digest
+               and rec['new_digest'] not in self._blobs
+               for rec in self._patches.values()):
+            if not self._promote_patches_for_base_locked(digest):
+                return
         try:
             (self.blob_dir / digest).unlink()
         except FileNotFoundError:
@@ -585,16 +733,402 @@ class FrameCache:
             raise
         self._best_effort_unlink(stage_path)
 
+    # ---------------------------------------------------------------- patches
+
+    def begin_patch(self, job, frame, base_frame, base_sha, offset,
+                    segment, new_digest):
+        """Validate and reserve a ``PATCH`` local revision.
+
+        The target key must be free (a registration is ``frame_conflict``;
+        an in-flight operation on it is ``frame_busy``).  The base key must
+        be a registration made by an ordinary PUT or bundle import whose
+        digest still equals ``base_sha256``; a patch-origin key is never a
+        valid base (``patch_base_conflict``), a missing base is
+        ``frame_unavailable`` and a damaged base is ``frame_damaged``.
+
+        Only the decoded replacement segment (1..64 KiB) is spooled and
+        charged as new persistent content; the complete target frame is
+        reconstructed on read and is later promoted to an independent blob
+        when its base medium is reclaimed.  The whole-frame digest is
+        verified by the handler before commit.
+        """
+        self._check_checkpoint(job, frame)
+        key = (job, frame)
+        base_key = (job, base_frame)
+        segment_len = len(segment)
+        seg_digest = hashlib.sha256(segment).hexdigest()
+        with self._cond:
+            if key in self._uploads:
+                raise FrameError(409, 'frame_busy')
+            if key in self._frames:
+                raise FrameError(409, 'frame_conflict')
+            base_digest = self._frames.get(base_key)
+            if base_digest is None:
+                raise FrameError(404, 'frame_unavailable')
+            if base_digest != base_sha:
+                raise FrameError(409, 'patch_base_conflict')
+            if base_key in self._patch_keys:
+                raise FrameError(409, 'patch_base_conflict')
+            if base_digest in self._damaged:
+                raise FrameError(503, 'frame_damaged')
+            base_size = self._blobs.get(base_digest)
+            if base_size is None:
+                raise FrameError(503, 'frame_damaged')
+            if offset + segment_len > base_size:
+                raise FrameError(400, 'invalid_patch')
+            if new_digest in self._damaged:
+                raise FrameError(503, 'frame_damaged')
+            # Same key-count ceiling as ordinary frames: the new target key
+            # joins the registered/in-flight key set.
+            distinct_keys = len(self._frames.keys() | self._uploads.keys())
+            if distinct_keys >= MAX_FRAME_KEYS:
+                raise FrameError(507, 'frame_capacity')
+            # Reserve only the segment's length before its bytes are spooled;
+            # the reconstructed full frame never becomes a quota-bypassing
+            # persistent body at commit time.
+            if self._used_locked() + segment_len > self.budget:
+                raise FrameError(507, 'frame_capacity')
+            token = uuid4().hex
+            stage_path = self.stage_dir / token
+            descriptor = os.open(stage_path,
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(descriptor)
+            self._staging[token] = (seg_digest, segment_len, stage_path)
+            pending = PendingPatch(key, base_key, base_digest, base_size,
+                                   offset, segment, seg_digest, new_digest,
+                                   token, stage_path)
+            self._uploads[key] = pending
+            self._cond.notify_all()
+            return pending
+
+    def abort_patch(self, pending, stage_file=None):
+        if stage_file is not None and not stage_file.closed:
+            stage_file.close()
+        with self._cond:
+            self._uploads.pop(pending.key, None)
+            entry = self._staging.pop(pending.token, None)
+            if entry is not None:
+                _digest, _size, stage_path = entry
+            else:
+                stage_path = pending.stage_path
+            self._best_effort_unlink(stage_path)
+            self._cond.notify_all()
+
+    @staticmethod
+    def _copy_range(handle, start, end, hasher, sink):
+        handle.seek(start)
+        remaining = end - start
+        while remaining > 0:
+            chunk = handle.read(min(_CHUNK, remaining))
+            if not chunk:
+                raise OSError('frame payload truncated')
+            hasher.update(chunk)
+            sink(chunk)
+            remaining -= len(chunk)
+
+    def _rebuild_patch(self, base_digest, offset, seg_digest, seg_size,
+                       total_size, sink, segment_handle=None,
+                       segment_data=None):
+        """Emit the complete patched frame through ``sink(chunk)``.
+
+        The base interval before/after the replacement is copied from the
+        base blob; the replacement interval comes from ``segment_data`` (the
+        just-decoded upload), an already-open ``segment_handle`` (a pinned
+        segment blob) or the segment blob file.  Returns the sha256 of the
+        rebuilt frame.  File IO runs without the cache condition for the
+        request-time verification; promotion calls it under the condition
+        with small frames.
+        """
+        hasher = hashlib.sha256()
+        segment_end = offset + seg_size
+        with open(self.blob_dir / base_digest, 'rb') as base:
+            self._copy_range(base, 0, offset, hasher, sink)
+            if segment_data is not None:
+                hasher.update(segment_data)
+                sink(segment_data)
+            else:
+                if segment_handle is not None and not segment_handle.closed:
+                    seg = segment_handle
+                    seg.seek(0)
+                    close_seg = False
+                else:
+                    seg = open(self.blob_dir / seg_digest, 'rb')
+                    close_seg = True
+                try:
+                    remaining = seg_size
+                    while remaining > 0:
+                        chunk = seg.read(min(_CHUNK, remaining))
+                        if not chunk:
+                            raise OSError('patch segment truncated')
+                        hasher.update(chunk)
+                        sink(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    if close_seg:
+                        seg.close()
+            self._copy_range(base, segment_end, total_size, hasher, sink)
+        return hasher.hexdigest()
+
+    def verify_patch_digest(self, pending):
+        """Hash the frame that the committed base+segment would produce.
+
+        The segment is still only in the request/spool, so it is fed from
+        the decoded bytes rather than the not-yet-published segment blob.
+        """
+        return self._rebuild_patch(
+            pending.base_digest, pending.offset, pending.seg_digest,
+            pending.seg_size, pending.base_size, lambda _chunk: None,
+            segment_data=pending.segment)
+
+    def commit_patch(self, pending, stage_file):
+        if stage_file is not None:
+            stage_file.flush()
+            os.fsync(stage_file.fileno())
+        job, frame = pending.key
+        try:
+            with self._cond:
+                if self._uploads.get(pending.key) is not pending:
+                    raise FrameError(500, 'patch state lost')
+                # At publish instant the base key must still be registered
+                # to exactly the digest the revision was computed against:
+                # a delete or a re-registration with another body aborts the
+                # revision with patch_base_conflict and leaves no target.
+                if self._frames.get(pending.base_key) != pending.base_digest:
+                    raise FrameError(409, 'patch_base_conflict')
+                _digest, seg_size, stage_path = \
+                    self._staging.pop(pending.token)
+                # The segment becomes a small content-addressed blob.  A
+                # identical segment already stored is reused at zero cost.
+                new_seg_blob = self._publish_stage_file(
+                    pending.seg_digest, seg_size, stage_path, stage_file)
+                if new_seg_blob:
+                    self._blobs[pending.seg_digest] = seg_size
+                self._uploads.pop(pending.key, None)
+                record = {
+                    'base_key': pending.base_key,
+                    'base_digest': pending.base_digest,
+                    'offset': pending.offset,
+                    'seg_digest': pending.seg_digest,
+                    'seg_size': seg_size,
+                    'new_digest': pending.new_digest,
+                    'total_size': pending.base_size,
+                }
+                with closing(self._connect()) as conn, conn:
+                    if new_seg_blob:
+                        conn.execute('INSERT INTO blobs VALUES (?, ?)',
+                                     (pending.seg_digest, seg_size))
+                    conn.execute('INSERT INTO frames VALUES (?, ?, ?)',
+                                 (job, frame, pending.new_digest))
+                    conn.execute(
+                        'INSERT INTO frame_patches '
+                        '(job, frame, base_job, base_frame, base_sha256, '
+                        'offset, segment_digest, length, new_sha256, '
+                        'total_size) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                        (job, frame, job, pending.base_key[1],
+                         pending.base_digest, pending.offset,
+                         pending.seg_digest, seg_size,
+                         pending.new_digest, pending.base_size))
+                self._frames[pending.key] = pending.new_digest
+                self._patch_keys.add(pending.key)
+                self._patches[pending.key] = record
+                self._cond.notify_all()
+        finally:
+            if stage_file is not None and not stage_file.closed:
+                stage_file.close()
+
+    def _reclaim_segment_locked(self, seg_digest):
+        """Drop a patch segment blob once no delta revision needs it."""
+        if seg_digest in self._frames.values() or \
+                self._readers.get(seg_digest, 0) or \
+                self._bundle_pins.get(seg_digest, 0):
+            return
+        for rec in self._patches.values():
+            if rec['seg_digest'] == seg_digest and \
+                    rec['new_digest'] not in self._blobs:
+                return
+        if seg_digest not in self._blobs:
+            return
+        try:
+            (self.blob_dir / seg_digest).unlink()
+        except FileNotFoundError:
+            pass
+        del self._blobs[seg_digest]
+        self._damaged.discard(seg_digest)
+        with closing(self._connect()) as conn, conn:
+            conn.execute('DELETE FROM blobs WHERE digest=?', (seg_digest,))
+            conn.execute('DELETE FROM frame_damage WHERE digest=?',
+                         (seg_digest,))
+
+    def _promote_patches_for_base_locked(self, base_digest):
+        """Materialize every delta patch reconstructed from ``base_digest``.
+
+        This runs inside GC when the base blob is about to be reclaimed.
+        Each dependent revision is rebuilt into its declared whole-frame
+        blob (its full length is reserved as a spool), verified by digest
+        and published as an independent content-addressed blob; its segment
+        blob is then reclaimed if nothing else uses it.  Returns False when
+        the promotion cannot fit the budget: the caller must retain the
+        base so the delta revisions keep delivering correct bytes.
+        """
+        dependents = [(key, rec) for key, rec in self._patches.items()
+                      if rec['base_digest'] == base_digest
+                      and rec['new_digest'] not in self._blobs]
+        if not dependents:
+            return True
+        for _key, rec in dependents:
+            total = rec['total_size']
+            new_digest = rec['new_digest']
+            if new_digest not in self._blobs and \
+                    self._used_locked() + total > self.budget:
+                return False
+            token = uuid4().hex
+            stage_path = self.stage_dir / token
+            try:
+                descriptor = os.open(
+                    stage_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(descriptor)
+            except OSError:
+                return False
+            self._staging[token] = (new_digest, total, stage_path)
+            handle = None
+            try:
+                handle = open(stage_path, 'r+b')
+                actual = self._rebuild_patch(
+                    base_digest, rec['offset'], rec['seg_digest'],
+                    rec['seg_size'], total, handle.write)
+                if actual != new_digest:
+                    raise OSError('promoted patch digest mismatch')
+                handle.flush()
+                os.fsync(handle.fileno())
+                _d, _s, sp = self._staging.pop(token)
+                published = self._publish_stage_file(
+                    new_digest, total, sp, handle)
+                if published:
+                    self._blobs[new_digest] = total
+                with closing(self._connect()) as conn, conn:
+                    if published:
+                        conn.execute('INSERT INTO blobs VALUES (?, ?)',
+                                     (new_digest, total))
+            except OSError:
+                self._staging.pop(token, None)
+                self._best_effort_unlink(stage_path)
+                if handle is not None and not handle.closed:
+                    handle.close()
+                return False
+            finally:
+                if handle is not None and not handle.closed:
+                    handle.close()
+            self._reclaim_segment_locked(rec['seg_digest'])
+        return True
+
+    def _reconcile_patch_promotions_locked(self):
+        """Promote delta revisions to full blobs once quota allows.
+
+        A promotion attempted while unrelated large content still fills the
+        budget is deferred (the base is retained so reconstruction keeps
+        working).  Every later capacity release (a frame delete, a bundle
+        release) calls this so a deferred revision is materialized promptly
+        and its base charge can be reclaimed -- this is what hands the freed
+        space back to other uploads without waiting for another event on the
+        base download.
+        """
+        for _ in range(len(self._patches) + 1):
+            progressed = False
+            for rec in list(self._patches.values()):
+                new_digest = rec['new_digest']
+                if new_digest in self._blobs:
+                    continue
+                total = rec['total_size']
+                if self._used_locked() + total > self.budget:
+                    continue
+                base_digest = rec['base_digest']
+                if self._promote_patches_for_base_locked(base_digest):
+                    progressed = True
+                    if base_digest in self._blobs and \
+                            base_digest not in self._frames.values() and \
+                            not self._readers.get(base_digest) and \
+                            not self._bundle_pins.get(base_digest):
+                        self._gc_locked(base_digest)
+            if not progressed:
+                break
+
+    def serve_patch(self, handler):
+        pending = None
+        stage_file = None
+        try:
+            job, frame = parse_frame_path(handler.path)
+            if handler.headers.get('Transfer-Encoding'):
+                raise FrameError(400, 'invalid_patch')
+            length_text = handler.headers.get('Content-Length')
+            if length_text is None or not length_text.isascii() \
+                    or not length_text.isdigit() or len(length_text) > 10:
+                raise FrameError(400, 'invalid_patch')
+            body_length = int(length_text)
+            if not 1 <= body_length <= MAX_PATCH_JSON_BYTES:
+                raise FrameError(400, 'invalid_patch')
+            raw = handler.rfile.read(body_length)
+            if len(raw) != body_length:
+                raise FrameError(400, 'invalid_patch')
+            try:
+                body = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise FrameError(400, 'invalid_patch') from exc
+            base_frame, base_sha, offset, segment, new_digest = \
+                parse_patch_body(body)
+            if base_frame == frame:
+                raise FrameError(400, 'invalid_patch')
+            pending = self.begin_patch(
+                job, frame, base_frame, base_sha, offset, segment,
+                new_digest)
+            stage_file = open(pending.stage_path, 'r+b')
+            try:
+                stage_file.write(pending.segment)
+                stage_file.flush()
+                os.fsync(stage_file.fileno())
+                actual_digest = self.verify_patch_digest(pending)
+            except OSError as exc:
+                raise FrameError(503, 'frame_damaged') from exc
+            if actual_digest != new_digest:
+                self.abort_patch(pending, stage_file)
+                stage_file = None
+                pending = None
+                raise FrameError(422, 'frame_digest_mismatch')
+            self.commit_patch(pending, stage_file)
+            stage_file = None
+            pending = None
+            data = json.dumps({'sha256': new_digest},
+                              separators=(',', ':')).encode()
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'application/json')
+            handler.send_header('Content-Length', str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+        except FrameError as exc:
+            if pending is not None:
+                self.abort_patch(pending, stage_file)
+            handler.close_connection = True
+            self._send_json(handler, exc.status, str(exc))
+        except (OSError, sqlite3.Error):
+            if pending is not None:
+                self.abort_patch(pending, stage_file)
+            handler.close_connection = True
+
     # ------------------------------------------------------------ shot bundles
 
     def build_bundle_snapshot(self, job):
         """Capture one consistent (checkpoint, epoch, frames) instant.
 
         A single ``BEGIN IMMEDIATE`` transaction reads both the authoritative
-        checkpoint and the frame registrations, so the two cannot interleave
-        with a checkpoint write; frame deletions additionally serialize on
-        the cache condition.  The transaction ends before any byte is
-        streamed, while every captured blob stays pinned for the response.
+        checkpoint and the frame registrations (plus PATCH records), so the
+        two cannot interleave with a checkpoint write; frame deletions
+        additionally serialize on the cache condition.  The transaction ends
+        before any byte is streamed, while every blob needed by the export
+        (including the base and segment of a still-delta revision) stays
+        pinned for the response.
+
+        Returns ``(frame, epoch, records, pins)`` where each record is
+        ``(frame_no, digest, size, plan)``; ``plan`` is None for a normal
+        blob or a reconstruction descriptor for a delta PATCH frame.
         """
         with self._cond:
             with closing(self._connect()) as conn:
@@ -606,17 +1140,46 @@ class FrameCache:
                     conn.rollback()
                     raise FrameError(404, 'unknown job')
                 frame, epoch = row
-                registered = conn.execute(
+                frame_rows = conn.execute(
                     'SELECT f.frame, f.digest, b.size FROM frames AS f '
-                    'JOIN blobs AS b ON b.digest = f.digest '
+                    'LEFT JOIN blobs AS b ON b.digest = f.digest '
                     'WHERE f.job=? ORDER BY f.frame', (job,)).fetchall()
-                records = [(frame_no, digest, size)
-                           for frame_no, digest, size in registered]
+                patch_rows = {
+                    pframe: (base_digest, offset, seg_digest, seg_len,
+                             total_size)
+                    for pframe, base_digest, offset, seg_digest, seg_len,
+                    total_size in conn.execute(
+                        'SELECT frame, base_sha256, offset, '
+                        'segment_digest, length, total_size '
+                        'FROM frame_patches WHERE job=?', (job,))}
+                records = []
+                pin_digests = []
+                damaged = False
+                for frame_no, digest, blob_size in frame_rows:
+                    patch = patch_rows.get(frame_no)
+                    if patch is not None and digest not in self._blobs:
+                        # Confirmed revision still stored as a delta: the
+                        # record digest is the whole-frame digest and the
+                        # payload is reconstructed from base + segment.
+                        base_digest, offset, seg_digest, seg_len, total_size = \
+                            patch
+                        plan = {'base_digest': base_digest,
+                                'seg_digest': seg_digest,
+                                'offset': offset, 'seg_size': seg_len}
+                        records.append((frame_no, digest, total_size, plan))
+                        pin_digests.extend((base_digest, seg_digest))
+                        if base_digest in self._damaged or \
+                                seg_digest in self._damaged:
+                            damaged = True
+                    else:
+                        records.append((frame_no, digest, blob_size, None))
+                        pin_digests.append(digest)
+                        if digest in self._damaged:
+                            damaged = True
                 # A job whose export would include a damaged registration can
                 # never answer 200 with a partial bundle: refuse the whole
                 # snapshot before any response byte is sent.
-                if any(digest in self._damaged
-                       for _frame_no, digest, _size in records):
+                if damaged:
                     conn.rollback()
                     raise FrameError(503, 'frame_damaged')
                 # Pin every distinct blob for the lifetime of the streaming
@@ -625,7 +1188,7 @@ class FrameCache:
                 pins = {}
                 open_files = []
                 try:
-                    for frame_no, digest, size in records:
+                    for digest in dict.fromkeys(pin_digests):
                         if digest in pins:
                             continue
                         pins[digest] = open(self.blob_dir / digest, 'rb')
@@ -645,7 +1208,7 @@ class FrameCache:
                     raise FrameError(503, 'frame cache unavailable')
             digest_set = set(pins)
             total = HEADER_SIZE + sum(
-                RECORD_HEADER_SIZE + size for _f, _d, size in records)
+                RECORD_HEADER_SIZE + size for _f, _d, size, _p in records)
             if total > MAX_BUNDLE_BYTES:
                 for handle in open_files:
                     handle.close()
@@ -672,6 +1235,8 @@ class FrameCache:
                     # A delete during the export may have left this blob
                     # unreferenced; reclaim it now that the stream ended.
                     self._gc_locked(digest)
+            # Released pins may make a deferred patch promotion fit.
+            self._reconcile_patch_promotions_locked()
             self._cond.notify_all()
 
     def begin_bundle(self):
@@ -1044,57 +1609,141 @@ class FrameCache:
                 self.abort_put(pending, stage_file)
             handler.close_connection = True
 
+    def _stream_patch_payload(self, handler, rec, base_handle,
+                             segment_handle, gate_digest, total_size):
+        """Stream the complete reconstructed bytes of a delta PATCH frame."""
+        out = handler.wfile
+        offset = rec['offset']
+        seg_size = rec['seg_size']
+        segment_end = offset + seg_size
+        sent = 0
+
+        def emit(handle, start, end):
+            nonlocal sent
+            handle.seek(start)
+            remaining = end - start
+            while remaining > 0:
+                chunk = handle.read(min(_CHUNK, remaining))
+                if not chunk:
+                    raise OSError('patch frame content truncated')
+                out.write(chunk)
+                sent += len(chunk)
+                if self.stream_gate is not None:
+                    self.stream_gate(gate_digest, sent, total_size)
+                remaining -= len(chunk)
+
+        emit(base_handle, 0, offset)
+        segment_handle.seek(0)
+        remaining = seg_size
+        while remaining > 0:
+            chunk = segment_handle.read(min(_CHUNK, remaining))
+            if not chunk:
+                raise OSError('patch segment truncated')
+            out.write(chunk)
+            sent += len(chunk)
+            if self.stream_gate is not None:
+                self.stream_gate(gate_digest, sent, total_size)
+            remaining -= len(chunk)
+        emit(base_handle, segment_end, total_size)
+        out.flush()
+
     def serve_get(self, handler):
         download = None
+        patch_handles = None
+        reader_digest = None
         try:
             job, frame = parse_frame_path(handler.path)
             self._check_checkpoint(job, frame)
+            key = (job, frame)
             with self._cond:
-                digest = self._frames.get((job, frame))
+                digest = self._frames.get(key)
                 if digest is None:
                     raise FrameError(404, 'frame_unavailable')
                 if digest in self._damaged:
                     raise FrameError(503, 'frame_damaged')
-                blob_path = self.blob_dir / digest
-                download = open(blob_path, 'rb')
-                self._readers[digest] = self._readers.get(digest, 0) + 1
-                size = self._blobs[digest]
+                record = self._patches.get(key)
+                delta = record is not None and digest not in self._blobs
+                if delta:
+                    # A still-delta revision is reconstructed from its base
+                    # blob and its segment blob.  The handles stay open for
+                    # the whole response; no ``_readers`` pin is taken on the
+                    # base so reclaiming the base (which promotes the
+                    # revision to a full blob) can proceed from a finishing
+                    # base download's GC.
+                    if record['base_digest'] in self._damaged or \
+                            record['seg_digest'] in self._damaged:
+                        raise FrameError(503, 'frame_damaged')
+                    try:
+                        base_handle = open(
+                            self.blob_dir / record['base_digest'], 'rb')
+                        segment_handle = open(
+                            self.blob_dir / record['seg_digest'], 'rb')
+                    except OSError as exc:
+                        raise FrameError(503, 'frame_damaged') from exc
+                    patch_handles = (base_handle, segment_handle)
+                    size = record['total_size']
+                else:
+                    blob_path = self.blob_dir / digest
+                    download = open(blob_path, 'rb')
+                    self._readers[digest] = \
+                        self._readers.get(digest, 0) + 1
+                    reader_digest = digest
+                    size = self._blobs[digest]
             try:
                 handler.send_response(200)
                 handler.send_header('Content-Type', 'application/octet-stream')
                 handler.send_header('Content-Length', str(size))
                 handler.send_header('X-Frame-SHA256', digest)
                 handler.end_headers()
-                sent = 0
-                while True:
-                    chunk = download.read(_CHUNK)
-                    if not chunk:
-                        break
-                    handler.wfile.write(chunk)
-                    sent += len(chunk)
-                    if self.stream_gate is not None:
-                        self.stream_gate(digest, sent, size)
-                handler.wfile.flush()
+                if delta:
+                    self._stream_patch_payload(
+                        handler, record, patch_handles[0], patch_handles[1],
+                        digest, size)
+                else:
+                    sent = 0
+                    while True:
+                        chunk = download.read(_CHUNK)
+                        if not chunk:
+                            break
+                        handler.wfile.write(chunk)
+                        sent += len(chunk)
+                        if self.stream_gate is not None:
+                            self.stream_gate(digest, sent, size)
+                    handler.wfile.flush()
             finally:
-                download.close()
-                with self._cond:
-                    remaining = self._readers[digest] - 1
-                    if remaining:
-                        self._readers[digest] = remaining
-                    else:
-                        self._readers.pop(digest, None)
-                        # A delete may have raced this download and left the
-                        # blob pinned; re-run GC now that no reader remains.
-                        self._gc_locked(digest)
-                    self._cond.notify_all()
+                if download is not None:
+                    download.close()
+                if patch_handles is not None:
+                    for handle in patch_handles:
+                        handle.close()
+                if reader_digest is not None:
+                    with self._cond:
+                        remaining = self._readers[reader_digest] - 1
+                        if remaining:
+                            self._readers[reader_digest] = remaining
+                        else:
+                            self._readers.pop(reader_digest, None)
+                            # A delete may have raced this download and left
+                            # the blob pinned; re-run GC now that no reader
+                            # remains (this may promote delta patches).
+                            self._gc_locked(reader_digest)
+                        self._cond.notify_all()
         except FrameError as exc:
             if download is not None and not download.closed:
                 download.close()
+            if patch_handles is not None:
+                for handle in patch_handles:
+                    if not handle.closed:
+                        handle.close()
             handler.close_connection = True
             self._send_json(handler, exc.status, str(exc))
         except OSError:
             if download is not None and not download.closed:
                 download.close()
+            if patch_handles is not None:
+                for handle in patch_handles:
+                    if not handle.closed:
+                        handle.close()
             handler.close_connection = True
 
     def serve_delete(self, handler):
@@ -1113,10 +1762,22 @@ class FrameCache:
                     # must heal, so the caller has to wait for it to finish.
                     raise FrameError(409, 'frame_busy')
                 del self._frames[key]
+                record = self._patches.pop(key, None)
+                self._patch_keys.discard(key)
                 with closing(self._connect()) as conn, conn:
                     conn.execute('DELETE FROM frames WHERE job=? AND frame=?',
                                  (job, frame))
+                    conn.execute(
+                        'DELETE FROM frame_patches WHERE job=? AND frame=?',
+                        (job, frame))
                 self._gc_locked(digest)
+                if record is not None and digest not in self._blobs:
+                    # The target was still a delta (no full blob of its own):
+                    # release its segment if no other revision shares it.
+                    self._reclaim_segment_locked(record['seg_digest'])
+                # Freed capacity may now let deferred delta revisions promote
+                # to independent full blobs and release their bases.
+                self._reconcile_patch_promotions_locked()
             handler.send_response(204)
             handler.send_header('Content-Length', '0')
             handler.end_headers()
@@ -1134,16 +1795,23 @@ class FrameCache:
             job = parse_bundle_path(handler.path)
             frame, epoch, records, pins = self.build_bundle_snapshot(job)
             total = HEADER_SIZE + sum(
-                RECORD_HEADER_SIZE + size for _f, _d, size in records)
+                RECORD_HEADER_SIZE + size for _f, _d, size, _p in records)
             handler.send_response(200)
             handler.send_header('Content-Type', 'application/octet-stream')
             handler.send_header('Content-Length', str(total))
             handler.end_headers()
             out = handler.wfile
             out.write(encode_header(frame, epoch, len(records)))
-            for frame_no, digest, size in records:
+            for frame_no, digest, size, plan in records:
                 out.write(encode_record_header(frame_no, size,
                                                bytes.fromhex(digest)))
+                if plan is not None:
+                    # Delta PATCH record: reconstruct the complete payload
+                    # from the pinned base and segment blobs.
+                    self._stream_patch_payload(
+                        handler, plan, pins[plan['base_digest']],
+                        pins[plan['seg_digest']], digest, size)
+                    continue
                 handle = pins[digest]
                 sent = 0
                 while sent < size:
